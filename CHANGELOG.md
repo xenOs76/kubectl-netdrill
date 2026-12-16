@@ -1,3 +1,15 @@
+# Changelog
+
+## 0.3.2 (2026-12-16)
+
+### Fix
+
+    update golang.org/x/net to v0.64.0 (and golang.org/x/crypto to v0.60.0) to resolve CVE-2026-97044 and CVE-2026-97047
+
+### CI
+
+    bump Go version to 1.27.5
+
 ## 0.3.1 (2026-11-26)
 
 ### Feat
