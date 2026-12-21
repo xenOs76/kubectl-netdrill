@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -13,6 +14,8 @@ import (
 	"github.com/xenos76/kubectl-netdrill/internal/k8s"
 	mcpsrv "github.com/xenos76/kubectl-netdrill/internal/mcp"
 )
+
+const mcpImageRefreshTTL = 10 * time.Minute
 
 var (
 	mcpOwner               string
@@ -61,6 +64,7 @@ to AI clients. Use --owner to bind create/delete/exec to pods you own.`,
 		}
 
 		podImage := Image
+		resolvedTag := Image
 
 		if mcpResolveImage {
 			resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -73,6 +77,7 @@ to AI clients. Use --owner to bind create/delete/exec to pods you own.`,
 			} else if resolved != Image {
 				slog.Info("resolved netdrill image", "from", Image, "to", resolved)
 				podImage = resolved
+				resolvedTag = resolved
 			}
 		}
 
@@ -98,6 +103,12 @@ to AI clients. Use --owner to bind create/delete/exec to pods you own.`,
 			}
 		}
 
+		resolver := newMCPImageResolver(Image, resolvedTag, podImage, mcpResolveImage, VerifyImage, image.VerifyOptions{
+			PublicKey:  CosignKey,
+			Identity:   CosignIdentity,
+			OIDCIssuer: CosignOIDCIssuer,
+		})
+
 		deps := &mcpsrv.Deps{
 			Client: client,
 			Config: restConfig,
@@ -116,10 +127,116 @@ to AI clients. Use --owner to bind create/delete/exec to pods you own.`,
 				AllowAnyPod: mcpInsecureAllowAnyPod,
 				MaxOutput:   mcpMaxOutputBytes,
 			},
+			ResolveImage: resolver.Resolve,
 		}
 
 		return runMCP(ctx, Version, deps)
 	},
+}
+
+// mcpImageResolver caches the resolved (and optionally Cosign-verified) image
+// for a TTL so long-lived MCP server processes pick up new :latest releases.
+type mcpImageResolver struct {
+	mu              sync.Mutex
+	configuredImage string
+	resolvedTag     string
+	currentImage    string
+	resolveEnabled  bool
+	verifyEnabled   bool
+	verifyOpts      image.VerifyOptions
+	ttl             time.Duration
+	expiresAt       time.Time
+	now             func() time.Time
+	resolveLatest   func(context.Context, string, *image.RegistryClient) (string, error)
+	verify          func(context.Context, image.VerifyOptions) (*image.VerifyResult, error)
+}
+
+func newMCPImageResolver(
+	configuredImage, resolvedTag, currentImage string,
+	resolveEnabled, verifyEnabled bool,
+	verifyOpts image.VerifyOptions,
+) *mcpImageResolver {
+	now := time.Now
+
+	return &mcpImageResolver{
+		configuredImage: configuredImage,
+		resolvedTag:     resolvedTag,
+		currentImage:    currentImage,
+		resolveEnabled:  resolveEnabled,
+		verifyEnabled:   verifyEnabled,
+		verifyOpts:      verifyOpts,
+		ttl:             mcpImageRefreshTTL,
+		expiresAt:       now().Add(mcpImageRefreshTTL),
+		now:             now,
+		resolveLatest:   resolveLatestImage,
+		verify:          verifyImageFn,
+	}
+}
+
+// Resolve returns the cached image, refreshing from the registry when the TTL
+// has expired and falling back to the last known good image on error.
+func (r *mcpImageResolver) Resolve(ctx context.Context) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.resolveEnabled || !image.NeedsLatestResolution(r.configuredImage) {
+		return r.currentImage
+	}
+
+	if r.now().Before(r.expiresAt) {
+		return r.currentImage
+	}
+
+	resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	resolved, err := r.resolveLatest(resolveCtx, r.configuredImage, nil)
+	if err != nil {
+		slog.Warn("netdrill image refresh failed; keeping last known good image",
+			"image", r.currentImage, "err", err)
+		r.expiresAt = r.now().Add(r.ttl)
+
+		return r.currentImage
+	}
+
+	if resolved == r.resolvedTag {
+		r.expiresAt = r.now().Add(r.ttl)
+
+		return r.currentImage
+	}
+
+	nextImage := resolved
+
+	if r.verifyEnabled {
+		verifyCtx, vCancel := context.WithTimeout(ctx, verifyTimeout)
+		defer vCancel()
+
+		opts := r.verifyOpts
+		opts.Image = resolved
+
+		res, err := r.verify(verifyCtx, opts)
+		if err != nil {
+			slog.Warn("cosign verification failed on image refresh; keeping last known good image",
+				"candidate", resolved, "fallback", r.currentImage, "err", err)
+			r.expiresAt = r.now().Add(r.ttl)
+
+			return r.currentImage
+		}
+
+		if res.Status == image.VerifyStatusSkippedMissing {
+			slog.Warn("image has no cosign signatures; skipping verification", "image", resolved)
+		} else {
+			slog.Info("verified cosign signature on refresh", "image", resolved, "digest", res.Digest)
+			nextImage = res.ResolvedRef
+		}
+	}
+
+	slog.Info("refreshed netdrill image", "from", r.currentImage, "to", nextImage)
+	r.resolvedTag = resolved
+	r.currentImage = nextImage
+	r.expiresAt = r.now().Add(r.ttl)
+
+	return r.currentImage
 }
 
 func init() {

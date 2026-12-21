@@ -61,7 +61,7 @@ func TestFetchToken_EmptyToken(t *testing.T) {
 	t.Parallel()
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]string{"token": ""})
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"token": ""}))
 	}))
 	t.Cleanup(srv.Close)
 
@@ -202,7 +202,7 @@ func TestResolveLatestSemverTag_TagsListError(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
-			_ = json.NewEncoder(w).Encode(map[string]string{"token": "t"})
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"token": "t"}))
 
 			return
 		}
@@ -239,9 +239,9 @@ func TestResolveIfLatest_NilClientUsesDefaultHook(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
-			_ = json.NewEncoder(w).Encode(map[string]string{"token": "t"})
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"token": "t"}))
 		case "/v2/xenos76/netdrill/tags/list":
-			_ = json.NewEncoder(w).Encode(map[string]any{"tags": []string{"v9.9.9"}})
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string][]string{"tags": {"v9.9.9"}}))
 		default:
 			http.NotFound(w, r)
 		}
@@ -259,4 +259,108 @@ func TestResolveIfLatest_NilClientUsesDefaultHook(t *testing.T) {
 	resolved, err := ResolveIfLatest(context.Background(), DefaultRepo+":latest", nil)
 	require.NoError(t, err)
 	assert.Equal(t, DefaultRepo+":v9.9.9", resolved)
+}
+
+func TestResolveIfLatest_PaginatedTags(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"token": "tok1"}))
+		case "/v2/xenos76/netdrill/tags/list":
+			if r.URL.Query().Get("last") == "" {
+				w.Header().Set("Link", `</v2/xenos76/netdrill/tags/list?last=v0.2.3&n=0>; rel="next"`)
+				assert.NoError(t, json.NewEncoder(w).Encode(map[string][]string{"tags": {"v0.0.4", "v0.2.3"}}))
+
+				return
+			}
+
+			assert.Equal(t, "v0.2.3", r.URL.Query().Get("last"))
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string][]string{"tags": {"v0.3.0", "v0.3.1", "latest"}}))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := &RegistryClient{BaseURL: srv.URL, HTTPClient: srv.Client()}
+
+	resolved, err := ResolveIfLatest(t.Context(), DefaultRepo+":latest", client)
+	require.NoError(t, err)
+	assert.Equal(t, DefaultRepo+":v0.3.1", resolved)
+}
+
+func TestFetchTags_PaginationEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ignores malformed and non-next Link headers", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Add("Link", `malformed-no-brackets`)
+			w.Header().Add("Link", `</v2/x/y/tags/list?last=a>; rel="prev"`)
+			w.Header().Add("Link", `<https://evil.example.com/v2/x/y/tags/list?last=a>; rel="next"`)
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string][]string{"tags": {"v0.1.0"}}))
+		}))
+		t.Cleanup(srv.Close)
+
+		client := &RegistryClient{BaseURL: srv.URL, HTTPClient: srv.Client()}
+		tags, err := client.fetchTags(t.Context(), "x/y", "tok")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"v0.1.0"}, tags)
+	})
+
+	t.Run("refreshes token on 401 mid-pagination", func(t *testing.T) {
+		t.Parallel()
+
+		tokenCalls := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/token":
+				tokenCalls++
+
+				assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"token": "fresh-tok"}))
+			case "/v2/x/y/tags/list":
+				if r.URL.Query().Get("last") == "" {
+					w.Header().Set("Link", `</v2/x/y/tags/list?last=v0.1.0>; rel="next"`)
+					assert.NoError(t, json.NewEncoder(w).Encode(map[string][]string{"tags": {"v0.1.0"}}))
+
+					return
+				}
+
+				if r.Header.Get("Authorization") != "Bearer fresh-tok" {
+					http.Error(w, "expired", http.StatusUnauthorized)
+
+					return
+				}
+
+				assert.NoError(t, json.NewEncoder(w).Encode(map[string][]string{"tags": {"v0.2.0"}}))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		client := &RegistryClient{BaseURL: srv.URL, HTTPClient: srv.Client()}
+		tags, err := client.fetchTags(t.Context(), "x/y", "stale-tok")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"v0.1.0", "v0.2.0"}, tags)
+		assert.Equal(t, 1, tokenCalls)
+	})
+
+	t.Run("stops at maxTagPages guard", func(t *testing.T) {
+		t.Parallel()
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Link", `</v2/x/y/tags/list?last=loop>; rel="next"`)
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string][]string{"tags": {"v0.1.0"}}))
+		}))
+		t.Cleanup(srv.Close)
+
+		client := &RegistryClient{BaseURL: srv.URL, HTTPClient: srv.Client()}
+		_, err := client.fetchTags(t.Context(), "x/y", "tok")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeded maximum tag pagination limit")
+	})
 }
