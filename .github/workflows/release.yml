@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - "*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -38,7 +41,7 @@ jobs:
 
       - uses: cachix/install-nix-action@v31
         with:
-          github_access_token: ${{ secrets.GH_GORELEASER_TOKEN }}
+          github_access_token: ${{ secrets.GH_GORELEASER_TOKEN || github.token }}
 
       - uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
 
@@ -52,7 +55,7 @@ jobs:
           args: release --snapshot --clean --skip=sign
           workdir: .
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_GORELEASER_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_GORELEASER_TOKEN || github.token }}
 
       - name: Upload snapshot packages
         uses: actions/upload-artifact@v4
@@ -307,7 +310,7 @@ jobs:
 
       - uses: cachix/install-nix-action@v31
         with:
-          github_access_token: ${{ secrets.GH_GORELEASER_TOKEN }}
+          github_access_token: ${{ secrets.GH_GORELEASER_TOKEN || github.token }}
 
       - uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
 
@@ -318,4 +321,4 @@ jobs:
           args: release --clean
           workdir: .
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_GORELEASER_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GH_GORELEASER_TOKEN || github.token }}
