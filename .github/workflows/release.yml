@@ -80,8 +80,12 @@ jobs:
       fail-fast: false
       matrix:
         format: [apk, deb, rpm]
-        arch: [arm64]
+        arch: [amd64, arm64]
     steps:
+      - name: Set up QEMU
+        if: matrix.arch != 'amd64'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
       - name: Download snapshot packages
         uses: actions/download-artifact@v4
         with:
@@ -166,19 +170,28 @@ jobs:
           echo "==> ok"
 
   goreleaser_smoke_krew:
-    name: Smoke-test Krew plugin (arm64)
+    name: Smoke-test Krew plugin (${{ matrix.arch }})
     runs-on: ubuntu-latest
     needs:
       - goreleaser_test
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     steps:
+      - name: Set up QEMU
+        if: matrix.arch != 'amd64'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
       - name: Download snapshot packages
         uses: actions/download-artifact@v4
         with:
           name: dist-packages
 
-      - name: Validate Krew manifest and plugin binary (arm64)
+      - name: Validate Krew manifest and plugin binary (${{ matrix.arch }})
         run: |
           set -euo pipefail
+          arch="${{ matrix.arch }}"
           manifest=$(find . -type f -name "netdrill.yaml" -print -quit)
           if [ -z "$manifest" ]; then
             echo "no netdrill.yaml Krew manifest found after artifact download" >&2
@@ -200,9 +213,9 @@ jobs:
           done
           echo "==> All Krew manifest sha256 checksums verified against tar.gz archives"
 
-          archive=$(find . -type f -name "*_Linux_arm64.tar.gz" -print -quit)
+          archive=$(find . -type f -name "*_Linux_${arch}.tar.gz" -print -quit)
           if [ -z "$archive" ]; then
-            echo "no *_Linux_arm64.tar.gz found" >&2
+            echo "no *_Linux_${arch}.tar.gz found" >&2
             exit 1
           fi
           name=$(basename "$archive")
@@ -220,7 +233,7 @@ jobs:
           kubectl-netdrill mcp --help >/dev/null
           EOF
           )
-          cid=$(docker create --platform "linux/arm64" --workdir /tmp alpine:3.25 sh -c "$container_script")
+          cid=$(docker create --platform "linux/${arch}" --workdir /tmp alpine:3.25 sh -c "$container_script")
           docker cp "$archive" "${cid}:/tmp/${name}"
           docker start -a "$cid"
           echo "==> ok"
