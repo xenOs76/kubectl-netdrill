@@ -316,3 +316,52 @@ func TestMcpImageResolver_ContextCancelAndDigestPreservation(t *testing.T) {
 	close(release)
 	assert.Equal(t, image.DefaultRepo+"@sha256:v033", <-done)
 }
+
+func TestMcpImageResolver_RefusesUnsignedSwitchAndReverifiesUnpinned(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	r := newMCPImageResolver(
+		image.DefaultRepo+":latest",
+		image.DefaultRepo+":v0.3.0",
+		image.DefaultRepo+":v0.3.0",
+		true,
+		true,
+		image.VerifyOptions{},
+	)
+	r.now = func() time.Time { return now }
+	r.expiresAt = now
+
+	// Already-cancelled context must not trigger refresh or advance expiresAt.
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	r.resolveLatest = func(_ context.Context, _ string, _ *image.RegistryClient) (string, error) {
+		t.Fatal("cancelled caller must not invoke resolveLatest")
+		return "", nil
+	}
+	assert.Equal(t, image.DefaultRepo+":v0.3.0", r.Resolve(cancelledCtx))
+	assert.Equal(t, now, r.expiresAt)
+
+	// Refuses switching unpinned startup tag to a different unsigned tag.
+	r.resolveLatest = func(_ context.Context, _ string, _ *image.RegistryClient) (string, error) {
+		return image.DefaultRepo + ":v0.3.2", nil
+	}
+	r.verify = func(_ context.Context, _ image.VerifyOptions) (*image.VerifyResult, error) {
+		return &image.VerifyResult{Status: image.VerifyStatusSkippedMissing}, nil
+	}
+	assert.Equal(t, image.DefaultRepo+":v0.3.0", r.Resolve(t.Context()))
+
+	// Re-verifies unchanged unpinned tag and upgrades once signed.
+	now = now.Add(r.ttl + time.Second)
+	r.resolveLatest = func(_ context.Context, _ string, _ *image.RegistryClient) (string, error) {
+		return image.DefaultRepo + ":v0.3.0", nil
+	}
+	r.verify = func(_ context.Context, _ image.VerifyOptions) (*image.VerifyResult, error) {
+		return &image.VerifyResult{
+			Status:      image.VerifyStatusVerified,
+			ResolvedRef: image.DefaultRepo + "@sha256:signed030",
+		}, nil
+	}
+	assert.Equal(t, image.DefaultRepo+"@sha256:signed030", r.Resolve(t.Context()))
+}

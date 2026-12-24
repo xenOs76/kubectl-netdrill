@@ -9,9 +9,7 @@ on:
       - main
   workflow_dispatch:
 
-permissions:
-  contents: write
-  security-events: write
+permissions: {}
 
 env:
   CGO_ENABLED: 0
@@ -19,11 +17,16 @@ env:
 
 jobs:
   code_checks:
+    permissions:
+      contents: read
+      security-events: write
     uses: ./.github/workflows/codeChecks.yml
 
   goreleaser_test:
     name: GoReleaser test release
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: code_checks
     strategy:
       matrix:
@@ -74,6 +77,8 @@ jobs:
   goreleaser_smoke:
     name: Smoke-test ${{ matrix.format }} (${{ matrix.arch }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs:
       - goreleaser_test
     strategy:
@@ -172,6 +177,8 @@ jobs:
   goreleaser_smoke_krew:
     name: Smoke-test Krew plugin (${{ matrix.arch }})
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs:
       - goreleaser_test
     strategy:
@@ -262,6 +269,8 @@ jobs:
   goreleaser_smoke_macos:
     name: Smoke-test macOS (arm64)
     runs-on: macos-latest
+    permissions:
+      contents: read
     needs:
       - goreleaser_test
     steps:
@@ -323,6 +332,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     name: Verify signed tag
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       commit: ${{ steps.verify.outputs.commit }}
     steps:
@@ -360,6 +371,8 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
     name: GoReleaser release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     needs:
       - code_checks
       - goreleaser_smoke

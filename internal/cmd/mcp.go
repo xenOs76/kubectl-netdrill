@@ -186,22 +186,24 @@ func (r *mcpImageResolver) Resolve(ctx context.Context) string {
 		return r.currentImage
 	}
 
+	if ctx.Err() != nil {
+		return r.cached()
+	}
+
 	select {
 	case r.mu <- struct{}{}:
 		defer func() { <-r.mu }()
 	case <-ctx.Done():
-		if cached := r.cachedImage.Load(); cached != nil {
-			return *cached
-		}
-
-		return r.currentImage
+		return r.cached()
 	}
 
 	if r.now().Before(r.expiresAt) {
 		return r.currentImage
 	}
 
-	resolveCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	refreshCtx := context.WithoutCancel(ctx)
+
+	resolveCtx, cancel := context.WithTimeout(refreshCtx, 10*time.Second)
 	defer cancel()
 
 	resolved, err := r.resolveLatest(resolveCtx, r.configuredImage, nil)
@@ -213,7 +215,7 @@ func (r *mcpImageResolver) Resolve(ctx context.Context) string {
 		return r.currentImage
 	}
 
-	if resolved == r.resolvedTag {
+	if resolved == r.resolvedTag && (!r.verifyEnabled || strings.Contains(r.currentImage, "@sha256:")) {
 		r.expiresAt = r.now().Add(r.ttl)
 
 		return r.currentImage
@@ -222,7 +224,7 @@ func (r *mcpImageResolver) Resolve(ctx context.Context) string {
 	nextImage := resolved
 
 	if r.verifyEnabled {
-		verifiedImage, ok := r.verifyRefreshCandidate(ctx, resolved)
+		verifiedImage, ok := r.verifyRefreshCandidate(refreshCtx, resolved)
 		if !ok {
 			r.expiresAt = r.now().Add(r.ttl)
 
@@ -237,6 +239,14 @@ func (r *mcpImageResolver) Resolve(ctx context.Context) string {
 	r.currentImage = nextImage
 	r.cachedImage.Store(&nextImage)
 	r.expiresAt = r.now().Add(r.ttl)
+
+	return r.currentImage
+}
+
+func (r *mcpImageResolver) cached() string {
+	if cached := r.cachedImage.Load(); cached != nil {
+		return *cached
+	}
 
 	return r.currentImage
 }
@@ -262,16 +272,10 @@ func (r *mcpImageResolver) verifyRefreshCandidate(ctx context.Context, candidate
 		return res.ResolvedRef, true
 	}
 
-	if strings.Contains(r.currentImage, "@sha256:") {
-		slog.Warn("candidate image has no cosign signatures; keeping verified digest",
-			"candidate", candidate, "image", r.currentImage)
+	slog.Warn("candidate image has no cosign signatures; refusing unsigned refresh",
+		"candidate", candidate, "image", r.currentImage)
 
-		return "", false
-	}
-
-	slog.Warn("image has no cosign signatures; skipping verification", "image", candidate)
-
-	return candidate, true
+	return "", false
 }
 
 func init() {
