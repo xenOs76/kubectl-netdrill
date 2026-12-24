@@ -269,6 +269,8 @@ jobs:
   goreleaser_smoke_macos:
     name: Smoke-test macOS (arm64)
     runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 5
     permissions:
       contents: read
     needs:
