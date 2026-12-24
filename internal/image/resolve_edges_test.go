@@ -391,3 +391,22 @@ func TestResolveSameOriginURL(t *testing.T) {
 	_, ok = resolveSameOriginURL("http://REGISTRY.LOCAL/v2/x/y/tags/list?n=10", baseHTTP)
 	assert.True(t, ok)
 }
+
+func TestParseNextLinkFromHeader_QuotedAndEscaped(t *testing.T) {
+	t.Parallel()
+
+	base, err := url.Parse("https://ghcr.io/v2/x/y/tags/list")
+	require.NoError(t, err)
+
+	// Semicolon inside quoted param must not split rel="next"; escaped quote must not end quote early.
+	hdr := `</prev>; title="a\";rel=next", </next>; title="foo;bar"; rel="next"`
+	next, ok := parseNextLinkFromHeader(hdr, base)
+	assert.True(t, ok)
+	assert.Equal(t, "https://ghcr.io/next", next)
+
+	// Escaped quote before comma inside quoted param must not prematurely split link.
+	hdr2 := `</first>; title="a\",b"; rel="prev", </second>; rel="next"`
+	next2, ok := parseNextLinkFromHeader(hdr2, base)
+	assert.True(t, ok)
+	assert.Equal(t, "https://ghcr.io/second", next2)
+}

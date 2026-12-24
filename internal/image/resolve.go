@@ -393,26 +393,43 @@ func effectivePort(u *url.URL) string {
 	}
 }
 
-func splitLinkParams(s string) (params, rest string) {
+func indexOutsideQuotes(s string, sep byte) int {
 	inQuotes := false
 
-	for i := range len(s) {
-		switch s[i] {
-		case '"':
+	for i := 0; i < len(s); i++ {
+		switch {
+		case inQuotes && s[i] == '\\':
+			i++
+		case s[i] == '"':
 			inQuotes = !inQuotes
-		case ',':
-			if !inQuotes {
-				return s[:i], s[i+1:]
-			}
+		case !inQuotes && s[i] == sep:
+			return i
 		default:
 		}
+	}
+
+	return -1
+}
+
+func splitLinkParams(s string) (params, rest string) {
+	if idx := indexOutsideQuotes(s, ','); idx >= 0 {
+		return s[:idx], s[idx+1:]
 	}
 
 	return s, ""
 }
 
 func hasRelNext(params string) bool {
-	for part := range strings.SplitSeq(params, ";") {
+	for params != "" {
+		var part string
+		if idx := indexOutsideQuotes(params, ';'); idx >= 0 {
+			part = params[:idx]
+			params = params[idx+1:]
+		} else {
+			part = params
+			params = ""
+		}
+
 		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
 		if len(kv) != 2 {
 			continue
