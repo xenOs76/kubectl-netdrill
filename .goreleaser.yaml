@@ -30,6 +30,7 @@ before:
     - sh -c 'go run . man pod --dest-dir manpages'
     - sh -c 'go run . man deployment --dest-dir manpages'
     - sh -c 'go run . man debug --dest-dir manpages'
+    - sh -c 'go run . man mcp --dest-dir manpages'
     - sh -c 'gzip manpages/*'
 
 builds:
@@ -41,6 +42,9 @@ builds:
     goarch:
       - amd64
       - arm64
+    ignore:
+      - goos: darwin
+        goarch: amd64
     ldflags:
       - -s -w -X github.com/xenos76/kubectl-netdrill/internal/cmd.Version={{.Version}}
 
@@ -106,6 +110,7 @@ homebrew_casks:
       - manpages/kubectl-netdrill-pod.1.gz
       - manpages/kubectl-netdrill-debug.1.gz
       - manpages/kubectl-netdrill-deployment.1.gz
+      - manpages/kubectl-netdrill-mcp.1.gz
 
     completions:
       bash: "completions/{{ .ProjectName }}.bash"
@@ -127,6 +132,7 @@ nix:
       installManPage manpages/kubectl-netdrill-pod.1.gz
       installManPage manpages/kubectl-netdrill-debug.1.gz
       installManPage manpages/kubectl-netdrill-deployment.1.gz
+      installManPage manpages/kubectl-netdrill-mcp.1.gz
       installShellCompletion --cmd kubectl-netdrill \
         --bash <($out/bin/kubectl-netdrill completion bash) \
         --fish <($out/bin/kubectl-netdrill completion fish) \

@@ -754,3 +754,27 @@ func TestHandleRunCreate_Secure(t *testing.T) {
 		assert.Nil(t, pod.Spec.Containers[0].SecurityContext)
 	})
 }
+
+func TestDeps_ResolveImageOverride(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	deps := testDeps(fake.NewSimpleClientset())
+	deps.ResolveImage = func(context.Context) string {
+		return "ghcr.io/xenos76/netdrill:v0.3.1"
+	}
+
+	_, _, err := handlePodCreate(ctx, deps, podCreateInput{PodName: "refreshed-pod"})
+	require.NoError(t, err)
+
+	pod, err := deps.Client.CoreV1().Pods("default").Get(ctx, "refreshed-pod", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "ghcr.io/xenos76/netdrill:v0.3.1", pod.Spec.Containers[0].Image)
+
+	_, _, err = handleDeploymentCreate(ctx, deps, deploymentCreateInput{Name: "refreshed-deploy"})
+	require.NoError(t, err)
+
+	deploy, err := deps.Client.AppsV1().Deployments("default").Get(ctx, "refreshed-deploy", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "ghcr.io/xenos76/netdrill:v0.3.1", deploy.Spec.Template.Spec.Containers[0].Image)
+}

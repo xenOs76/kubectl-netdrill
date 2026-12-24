@@ -20,6 +20,9 @@ const (
 	DefaultRepo = "ghcr.io/xenos76/netdrill"
 
 	defaultGHCR = "https://ghcr.io"
+
+	// maxTagPages bounds OCI tags/list pagination to guard against infinite loops.
+	maxTagPages = 50
 )
 
 // RegistryClient fetches tags from an OCI distribution registry (GHCR-compatible).
@@ -226,37 +229,227 @@ func (c *RegistryClient) fetchToken(ctx context.Context, repoPath string) (strin
 	return body.Token, nil
 }
 
-// fetchTags lists tag names for repoPath using the given bearer token.
+// fetchTags lists all tag names for repoPath using the given bearer token,
+// following OCI Distribution Spec Link rel="next" pagination headers.
 func (c *RegistryClient) fetchTags(ctx context.Context, repoPath, token string) ([]string, error) {
 	base := strings.TrimSuffix(c.BaseURL, "/")
 	tagsURL := base + "/v2/" + repoPath + "/tags/list"
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tagsURL, nil)
-	if err != nil {
-		return nil, err
+	var allTags []string
+
+	for range maxTagPages {
+		page, err := c.fetchTagsPage(ctx, repoPath, tagsURL, token)
+		if err != nil {
+			return nil, err
+		}
+
+		token = page.token
+
+		allTags = append(allTags, page.tags...)
+
+		if page.nextURL == "" {
+			return allTags, nil
+		}
+
+		tagsURL = page.nextURL
 	}
 
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Accept", "application/json")
+	return nil, fmt.Errorf("exceeded maximum tag pagination limit (%d pages)", maxTagPages)
+}
 
-	resp, err := c.http().Do(req)
-	if err != nil {
-		return nil, err
+type tagsPage struct {
+	tags    []string
+	nextURL string
+	token   string
+}
+
+// fetchTagsPage fetches a single page of tags and returns any next-page URL from the Link header.
+// If the registry responds with 401 Unauthorized, it refreshes the bearer token once and retries.
+func (c *RegistryClient) fetchTagsPage(ctx context.Context, repoPath, tagsURL, token string) (tagsPage, error) {
+	for attempt := range 2 {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, tagsURL, nil)
+		if err != nil {
+			return tagsPage{}, err
+		}
+
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := c.http().Do(req)
+		if err != nil {
+			return tagsPage{}, err
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			_ = resp.Body.Close()
+
+			refreshed, tokErr := c.fetchToken(ctx, repoPath)
+			if tokErr != nil {
+				return tagsPage{}, fmt.Errorf("refreshing registry token: %w", tokErr)
+			}
+
+			token = refreshed
+
+			continue
+		}
+
+		tags, nextURL, err := decodeTagsPageResponse(resp, req.URL)
+		_ = resp.Body.Close()
+
+		return tagsPage{tags: tags, nextURL: nextURL, token: token}, err
 	}
-	defer resp.Body.Close()
 
+	return tagsPage{}, errors.New("registry authentication failed")
+}
+
+func decodeTagsPageResponse(resp *http.Response, reqURL *url.URL) ([]string, string, error) {
 	if resp.StatusCode != http.StatusOK {
-		return nil, statusError(resp)
+		return nil, "", statusError(resp)
 	}
 
 	var body struct {
 		Tags []string `json:"tags"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	return body.Tags, nil
+	nextURL, _ := parseNextLink(resp.Header.Values("Link"), reqURL)
+
+	return body.Tags, nextURL, nil
+}
+
+// parseNextLink extracts the target URL for rel="next" from RFC 8288 Link headers
+// and resolves it against baseURL. Cross-origin links are ignored.
+func parseNextLink(headers []string, baseURL *url.URL) (string, bool) {
+	for _, h := range headers {
+		if next, ok := parseNextLinkFromHeader(h, baseURL); ok {
+			return next, true
+		}
+	}
+
+	return "", false
+}
+
+func parseNextLinkFromHeader(header string, baseURL *url.URL) (string, bool) {
+	rest := header
+	for len(rest) > 0 {
+		lt := strings.IndexByte(rest, '<')
+		if lt == -1 {
+			return "", false
+		}
+
+		gt := strings.IndexByte(rest[lt+1:], '>')
+		if gt == -1 {
+			return "", false
+		}
+
+		rawTarget := strings.TrimSpace(rest[lt+1 : lt+1+gt])
+		after := rest[lt+1+gt+1:]
+
+		// Params for this link end at the next comma outside quotes (or end of header).
+		params, nextRest := splitLinkParams(after)
+		rest = nextRest
+
+		if !hasRelNext(params) || rawTarget == "" {
+			continue
+		}
+
+		if resolved, ok := resolveSameOriginURL(rawTarget, baseURL); ok {
+			return resolved, true
+		}
+	}
+
+	return "", false
+}
+
+func resolveSameOriginURL(rawTarget string, baseURL *url.URL) (string, bool) {
+	resolved, err := baseURL.Parse(rawTarget)
+	if err != nil {
+		return "", false
+	}
+
+	if !strings.EqualFold(resolved.Scheme, baseURL.Scheme) ||
+		!strings.EqualFold(resolved.Hostname(), baseURL.Hostname()) ||
+		effectivePort(resolved) != effectivePort(baseURL) {
+		return "", false
+	}
+
+	return resolved.String(), true
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func indexOutsideQuotes(s string, sep byte) int {
+	inQuotes := false
+
+	for i := 0; i < len(s); i++ {
+		switch {
+		case inQuotes && s[i] == '\\':
+			i++
+		case s[i] == '"':
+			inQuotes = !inQuotes
+		case !inQuotes && s[i] == sep:
+			return i
+		default:
+		}
+	}
+
+	return -1
+}
+
+func splitLinkParams(s string) (params, rest string) {
+	if idx := indexOutsideQuotes(s, ','); idx >= 0 {
+		return s[:idx], s[idx+1:]
+	}
+
+	return s, ""
+}
+
+func hasRelNext(params string) bool {
+	for params != "" {
+		var part string
+		if idx := indexOutsideQuotes(params, ';'); idx >= 0 {
+			part = params[:idx]
+			params = params[idx+1:]
+		} else {
+			part = params
+			params = ""
+		}
+
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+
+		if !strings.EqualFold(strings.TrimSpace(kv[0]), "rel") {
+			continue
+		}
+
+		val := strings.TrimSpace(kv[1])
+		val = strings.Trim(val, `"`)
+
+		for rel := range strings.FieldsSeq(val) {
+			if strings.EqualFold(rel, "next") {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // http returns the HTTP client to use for registry requests.

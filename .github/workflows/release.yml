@@ -4,39 +4,401 @@ on:
   push:
     tags:
       - "*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
   contents: write
+  security-events: write
+
+env:
+  CGO_ENABLED: 0
+  DOCKER_CLI_EXPERIMENTAL: "enabled"
 
 jobs:
-  goreleaser:
+  code_checks:
+    uses: ./.github/workflows/codeChecks.yml
+
+  goreleaser_test:
+    name: GoReleaser test release
     runs-on: ubuntu-latest
+    needs: code_checks
     strategy:
       matrix:
         go-version: ["1.27.5"]
 
-    env:
-      DOCKER_CLI_EXPERIMENTAL: "enabled"
-
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: ${{ matrix.go-version }}
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          github_access_token: ${{ github.token }}
+
+      - uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      - name: Run GoReleaser test
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
+        with:
+          version: "~> 2"
+          args: release --snapshot --clean --skip=sign
+          workdir: .
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Upload snapshot packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-packages
+          path: |
+            dist/*.apk
+            dist/*.deb
+            dist/*.rpm
+            dist/*.tar.gz
+            dist/*.yaml
+            dist/**/*.yaml
+          if-no-files-found: error
+
+  goreleaser_smoke:
+    name: Smoke-test ${{ matrix.format }} (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    needs:
+      - goreleaser_test
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [apk, deb, rpm]
+        arch: [amd64, arm64]
+    steps:
+      - name: Set up QEMU
+        if: matrix.arch != 'amd64'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      - name: Download snapshot packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-packages
+
+      - name: Smoke-test ${{ matrix.format }} (${{ matrix.arch }}) package
+        run: |
+          set -euo pipefail
+          format="${{ matrix.format }}"
+          arch="${{ matrix.arch }}"
+          pkg=$(find . -type f -name "*_linux_${arch}.${format}" -print -quit)
+          if [ -z "$pkg" ]; then
+            echo "no *_linux_${arch}.${format} after artifact download" >&2
+            find . -type f -name "*.${format}" -print >&2 || true
+            exit 1
+          fi
+          name=$(basename "$pkg")
+          case "$format" in
+            apk)
+              image="alpine:3.25"
+              install="apk add --allow-untrusted -U /tmp/${name}"
+              uninstall="apk del kubectl-netdrill"
+              ;;
+            deb)
+              image="ubuntu:26.04"
+              install="rm -f /etc/dpkg/dpkg.cfg.d/excludes && DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y /tmp/${name}"
+              uninstall="DEBIAN_FRONTEND=noninteractive apt-get purge -y kubectl-netdrill"
+              ;;
+            rpm)
+              image="fedora:45"
+              install="dnf install -y --nogpgcheck /tmp/${name}"
+              uninstall="dnf remove -y kubectl-netdrill"
+              ;;
+            *)
+              echo "unknown format ${format}" >&2
+              exit 1
+              ;;
+          esac
+          echo "==> smoke-test format=${format} arch=${arch} image=${image}"
+          echo "==> package ${pkg} ($(du -h "$pkg" | cut -f1))"
+          cid=""
+          cleanup() { [ -n "$cid" ] && docker rm -f "$cid" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          container_script=$(cat <<EOF
+          set -eu
+          ${install}
+          ver=\$(kubectl-netdrill --version 2>&1)
+          test -n "\$ver"
+          echo "==> version: \$ver"
+          kubectl-netdrill --help >/dev/null
+          kubectl-netdrill pod --help >/dev/null
+          kubectl-netdrill deployment --help >/dev/null
+          kubectl-netdrill debug --help >/dev/null
+          kubectl-netdrill run --help >/dev/null
+          kubectl-netdrill mcp --help >/dev/null
+          for f in \
+            /etc/bash_completion.d/kubectl-netdrill \
+            /usr/share/fish/vendor_completions.d/kubectl-netdrill.fish \
+            /usr/share/zsh/vendor-completions/_kubectl-netdrill \
+            /usr/share/man/man1/kubectl-netdrill.1.gz \
+            /usr/share/man/man1/kubectl-netdrill-run.1.gz \
+            /usr/share/man/man1/kubectl-netdrill-pod.1.gz \
+            /usr/share/man/man1/kubectl-netdrill-deployment.1.gz \
+            /usr/share/man/man1/kubectl-netdrill-debug.1.gz \
+            /usr/share/man/man1/kubectl-netdrill-mcp.1.gz; do
+            test -s "\$f" || { echo "missing or empty packaged file: \$f" >&2; exit 1; }
+          done
+          ${uninstall}
+          hash -r
+          if [ -e /usr/bin/kubectl-netdrill ] || command -v kubectl-netdrill >/dev/null 2>&1; then
+            echo "kubectl-netdrill still present after uninstall" >&2
+            exit 1
+          fi
+          EOF
+          )
+          echo "==> docker create --platform linux/${arch} ${image}"
+          cid=$(docker create --platform "linux/${arch}" --workdir /tmp "$image" sh -c "$container_script")
+          echo "==> docker cp ${pkg} -> ${cid}:/tmp/${name}"
+          docker cp "$pkg" "${cid}:/tmp/${name}"
+          echo "==> docker start (install, verify, uninstall)"
+          docker start -a "$cid"
+          echo "==> ok"
+
+  goreleaser_smoke_krew:
+    name: Smoke-test Krew plugin (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    needs:
+      - goreleaser_test
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Set up QEMU
+        if: matrix.arch != 'amd64'
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+
+      - name: Download snapshot packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-packages
+
+      - name: Validate Krew manifest and plugin binary (${{ matrix.arch }})
+        run: |
+          set -euo pipefail
+          arch="${{ matrix.arch }}"
+          manifest=$(find . -type f -name "netdrill.yaml" -print -quit)
+          if [ -z "$manifest" ]; then
+            echo "no netdrill.yaml Krew manifest found after artifact download" >&2
+            find . -type f -name "*.yaml" -print >&2 || true
+            exit 1
+          fi
+          echo "==> Krew manifest: ${manifest}"
+
+          archive=$(ruby -ryaml -rdigest -e '
+            manifest_path, target_arch = ARGV
+            doc = YAML.safe_load(File.read(manifest_path))
+            abort "invalid apiVersion" unless doc["apiVersion"] == "krew.googlecontainertools.github.com/v1alpha2"
+            abort "invalid kind" unless doc["kind"] == "Plugin"
+            abort "invalid metadata.name" unless doc.dig("metadata", "name") == "netdrill"
+
+            platforms = doc.dig("spec", "platforms")
+            abort "spec.platforms must be a non-empty array" unless platforms.is_a?(Array) && !platforms.empty?
+
+            archives = Dir.glob("**/*.tar.gz").each_with_object({}) { |p, h| h[File.basename(p)] = p }
+            abort "no tar.gz archives found" if archives.empty?
+
+            matched_archive = nil
+            platforms.each_with_index do |plat, idx|
+              sha = plat["sha256"].to_s
+              abort "platform[#{idx}] missing or malformed sha256: #{sha.inspect}" unless sha.match?(/\A[0-9a-f]{64}\z/)
+
+              uri = plat["uri"].to_s
+              abort "platform[#{idx}] missing uri" if uri.empty?
+
+              base = File.basename(uri.split("?").first)
+              file = archives[base]
+              abort "platform[#{idx}] archive #{base} not found in artifacts" unless file
+
+              actual = Digest::SHA256.file(file).hexdigest
+              abort "platform[#{idx}] sha256 mismatch for #{base}: manifest=#{sha} actual=#{actual}" unless actual == sha
+
+              labels = plat.dig("selector", "matchLabels") || {}
+              if labels["os"] == "linux" && labels["arch"] == target_arch
+                matched_archive = file
+              end
+            end
+
+            abort "no linux/#{target_arch} platform entry found in manifest" unless matched_archive
+            puts matched_archive
+          ' "$manifest" "$arch")
+
+          echo "==> Verified all Krew platform entries; testing linux/${arch} archive: ${archive}"
+          name=$(basename "$archive")
+          cid=""
+          cleanup() { [ -n "$cid" ] && docker rm -f "$cid" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          container_script=$(cat <<EOF
+          set -eu
+          tar -xzf "/tmp/${name}" -C /usr/local/bin kubectl-netdrill
+          chmod +x /usr/local/bin/kubectl-netdrill
+          ver=\$(kubectl-netdrill --version 2>&1)
+          test -n "\$ver"
+          echo "==> krew plugin binary version: \$ver"
+          kubectl-netdrill --help >/dev/null
+          kubectl-netdrill mcp --help >/dev/null
+          EOF
+          )
+          cid=$(docker create --platform "linux/${arch}" --workdir /tmp alpine:3.25 sh -c "$container_script")
+          docker cp "$archive" "${cid}:/tmp/${name}"
+          docker start -a "$cid"
+          echo "==> ok"
+
+  goreleaser_smoke_macos:
+    name: Smoke-test macOS (arm64)
+    runs-on: macos-latest
+    needs:
+      - goreleaser_test
+    steps:
+      - name: Download snapshot packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-packages
+
+      - name: Verify Darwin arm64 archive and binary
+        run: |
+          set -euo pipefail
+          uname_arch=$(uname -m)
+          if [ "$uname_arch" != "arm64" ]; then
+            echo "expected arm64 macOS runner, got ${uname_arch}" >&2
+            exit 1
+          fi
+
+          archive=$(find . -type f -name "*_Darwin_arm64.tar.gz" -print -quit)
+          if [ -z "$archive" ]; then
+            echo "no *_Darwin_arm64.tar.gz found after artifact download" >&2
+            find . -type f -name "*.tar.gz" -print >&2 || true
+            exit 1
+          fi
+          echo "==> Darwin arm64 archive: ${archive}"
+
+          workdir=$(mktemp -d)
+          trap 'rm -rf "$workdir"' EXIT
+          tar -xzf "$archive" -C "$workdir"
+
+          bin="${workdir}/kubectl-netdrill"
+          test -x "$bin" || chmod +x "$bin"
+
+          ver=$("$bin" --version 2>&1)
+          test -n "$ver"
+          echo "==> version: $ver"
+
+          "$bin" --help >/dev/null
+          "$bin" pod --help >/dev/null
+          "$bin" deployment --help >/dev/null
+          "$bin" debug --help >/dev/null
+          "$bin" run --help >/dev/null
+          "$bin" mcp --help >/dev/null
+
+          for f in \
+            "${workdir}/completions/kubectl-netdrill.bash" \
+            "${workdir}/completions/kubectl-netdrill.fish" \
+            "${workdir}/completions/_kubectl-netdrill" \
+            "${workdir}/manpages/kubectl-netdrill.1.gz" \
+            "${workdir}/manpages/kubectl-netdrill-run.1.gz" \
+            "${workdir}/manpages/kubectl-netdrill-pod.1.gz" \
+            "${workdir}/manpages/kubectl-netdrill-deployment.1.gz" \
+            "${workdir}/manpages/kubectl-netdrill-debug.1.gz" \
+            "${workdir}/manpages/kubectl-netdrill-mcp.1.gz"; do
+            test -s "$f" || { echo "missing or empty archived file: $f" >&2; exit 1; }
+          done
+          echo "==> ok"
+
+  verify_tag_signature:
+    if: startsWith(github.ref, 'refs/tags/')
+    name: Verify signed tag
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.verify.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Verify GPG tag signature
+        id: verify
+        env:
+          GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY || vars.RELEASE_GPG_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF#refs/tags/}"
+          if [ -z "${GPG_PUBLIC_KEY}" ]; then
+            echo "RELEASE_GPG_PUBLIC_KEY secret/variable is not set; cannot verify tag ${tag}" >&2
+            exit 1
+          fi
+          gnupghome=$(mktemp -d)
+          trap 'rm -rf "$gnupghome"' EXIT
+          chmod 700 "$gnupghome"
+          export GNUPGHOME="$gnupghome"
+          printf '%s\n' "$GPG_PUBLIC_KEY" | gpg --batch --import
+          git fetch --force --tags
+          git verify-tag "$tag"
+          tag_commit=$(git rev-parse "${tag}^{commit}")
+          if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+            echo "tag ${tag} points to ${tag_commit}, expected ${GITHUB_SHA}" >&2
+            exit 1
+          fi
+          echo "commit=${tag_commit}" >> "$GITHUB_OUTPUT"
+
+  goreleaser:
+    if: startsWith(github.ref, 'refs/tags/')
+    name: GoReleaser release
+    runs-on: ubuntu-latest
+    needs:
+      - code_checks
+      - goreleaser_smoke
+      - goreleaser_smoke_krew
+      - goreleaser_smoke_macos
+      - verify_tag_signature
+    strategy:
+      matrix:
+        go-version: ["1.27.5"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Verify checkout matches signed tag
+        run: |
+          set -euo pipefail
+          head_sha=$(git rev-parse HEAD)
+          expected="${{ needs.verify_tag_signature.outputs.commit }}"
+          if [ "$head_sha" != "$expected" ]; then
+            echo "HEAD ${head_sha} does not match verified tag commit ${expected}" >&2
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: ${{ matrix.go-version }}
+
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
         with:
           github_access_token: ${{ secrets.GH_GORELEASER_TOKEN }}
 
       - uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
 
       - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v6
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           version: "~> 2"
           args: release --clean

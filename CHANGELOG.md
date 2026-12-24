@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.3 (2026-12-23)
+
+### Fix
+
+    paginate OCI /v2/<repo>/tags/list responses via RFC 8288 Link headers (with same-origin check, 401 token refresh, and max-page guard) so :latest resolution sees releases past the 100-tag boundary
+    refresh :latest image resolution and Cosign verification in MCP server on a 10-minute TTL instead of freezing the startup digest
+
+### CI
+
+    add pre-release snapshot, Linux package, Krew, and macOS arm64 smoke tests to release workflow
+
 ## 0.3.2 (2026-12-16)
 
 ### Fix

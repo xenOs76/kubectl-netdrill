@@ -79,7 +79,7 @@ func TestResolveLatestSemverTag_mockRegistry(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
-			_ = json.NewEncoder(w).Encode(map[string]string{"token": "test-token"})
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"token": "test-token"}))
 		case "/v2/xenos76/netdrill/tags/list":
 			if r.Header.Get("Authorization") != "Bearer test-token" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -87,10 +87,13 @@ func TestResolveLatestSemverTag_mockRegistry(t *testing.T) {
 				return
 			}
 
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"name": "xenos76/netdrill",
-				"tags": []string{"latest", "v0.1.0", "v0.1.2", "nightly"},
-			})
+			assert.NoError(t, json.NewEncoder(w).Encode(struct {
+				Name string   `json:"name"`
+				Tags []string `json:"tags"`
+			}{
+				Name: "xenos76/netdrill",
+				Tags: []string{"latest", "v0.1.0", "v0.1.2", "nightly"},
+			}))
 		default:
 			http.NotFound(w, r)
 		}
@@ -113,9 +116,9 @@ func TestResolveIfLatest_mockRegistry(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/token":
-			_ = json.NewEncoder(w).Encode(map[string]string{"token": "tok"})
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]string{"token": "tok"}))
 		case "/v2/xenos76/netdrill/tags/list":
-			_ = json.NewEncoder(w).Encode(map[string]any{"tags": []string{"v0.2.0", "v0.1.9"}})
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string][]string{"tags": {"v0.2.0", "v0.1.9"}}))
 		default:
 			http.NotFound(w, r)
 		}

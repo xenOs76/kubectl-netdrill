@@ -268,11 +268,16 @@ func defaultPodName(name string) string {
 }
 
 // podConfigFromCreateInput converts MCP pod creation input into a netdrill.PodConfig.
-func podConfigFromCreateInput(deps *Deps, in podCreateInput, ns, podName string) netdrill.PodConfig {
+func podConfigFromCreateInput(
+	ctx context.Context,
+	deps *Deps,
+	in podCreateInput,
+	ns, podName string,
+) netdrill.PodConfig {
 	return netdrill.PodConfig{
 		Namespace:       ns,
 		PodName:         podName,
-		Image:           deps.Cfg.Image,
+		Image:           deps.resolveImage(ctx),
 		ImagePullPolicy: deps.Cfg.ImagePullPolicy,
 		Owner:           deps.Cfg.Owner,
 		Ticket:          in.TicketID,
@@ -311,7 +316,7 @@ func handlePodCreate(ctx context.Context, deps *Deps, in podCreateInput) (*mcp.C
 	ns := resolveNamespace(deps, in.Namespace)
 	podName := defaultPodName(in.PodName)
 
-	cfg := podConfigFromCreateInput(deps, in, ns, podName)
+	cfg := podConfigFromCreateInput(ctx, deps, in, ns, podName)
 
 	if in.SameAs != "" {
 		var err error
@@ -350,7 +355,7 @@ func handleRunCreate(ctx context.Context, deps *Deps, in runCreateInput) (*mcp.C
 	ns := resolveNamespace(deps, in.Namespace)
 	podName := defaultPodName(in.PodName)
 
-	cfg := podConfigFromCreateInput(deps, in.podCreateInput, ns, podName)
+	cfg := podConfigFromCreateInput(ctx, deps, in.podCreateInput, ns, podName)
 
 	if in.SameAs != "" {
 		var err error
@@ -502,7 +507,7 @@ func handleDeploymentCreate(
 		PodConfig: netdrill.PodConfig{
 			Namespace:       ns,
 			PodName:         name,
-			Image:           deps.Cfg.Image,
+			Image:           deps.resolveImage(ctx),
 			ImagePullPolicy: deps.Cfg.ImagePullPolicy,
 			Owner:           deps.Cfg.Owner,
 			Ticket:          in.TicketID,
@@ -679,6 +684,8 @@ func handleDebugAdd(ctx context.Context, deps *Deps, in debugAddInput) (*mcp.Cal
 		return nil, nil, errors.New("podName is required")
 	}
 
+	img := deps.resolveImage(ctx)
+
 	if _, err := deps.getAuthorizedPod(ctx, ns, podName, in.TicketID); err != nil {
 		return nil, nil, err
 	}
@@ -687,7 +694,7 @@ func handleDebugAdd(ctx context.Context, deps *Deps, in debugAddInput) (*mcp.Cal
 		Namespace:       ns,
 		PodName:         podName,
 		ContainerName:   netdrill.ContainerDebug,
-		Image:           deps.Cfg.Image,
+		Image:           img,
 		ImagePullPolicy: deps.Cfg.ImagePullPolicy,
 		TargetProcess:   in.TargetContainer,
 	}
