@@ -259,3 +259,60 @@ func TestMcpImageResolver_TTLRefreshAndFallback(t *testing.T) {
 	assert.Equal(t, 3, resolveCalls)
 	assert.Equal(t, 2, verifyCalls)
 }
+
+func TestMcpImageResolver_ContextCancelAndDigestPreservation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	r := newMCPImageResolver(
+		image.DefaultRepo+":latest",
+		image.DefaultRepo+":v0.3.0",
+		image.DefaultRepo+"@sha256:verified",
+		true,
+		true,
+		image.VerifyOptions{},
+	)
+	r.now = func() time.Time { return now }
+	r.expiresAt = now
+
+	// Does not downgrade verified digest to unsigned mutable tag.
+	now = now.Add(r.ttl + time.Second)
+	r.resolveLatest = func(_ context.Context, _ string, _ *image.RegistryClient) (string, error) {
+		return image.DefaultRepo + ":v0.3.2", nil
+	}
+	r.verify = func(_ context.Context, _ image.VerifyOptions) (*image.VerifyResult, error) {
+		return &image.VerifyResult{Status: image.VerifyStatusSkippedMissing}, nil
+	}
+	assert.Equal(t, image.DefaultRepo+"@sha256:verified", r.Resolve(t.Context()))
+
+	// Cancelled caller waiting on an in-flight refresh returns cached image without blocking.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	now = now.Add(r.ttl + time.Second)
+	r.resolveLatest = func(_ context.Context, _ string, _ *image.RegistryClient) (string, error) {
+		close(started)
+		<-release
+
+		return image.DefaultRepo + ":v0.3.3", nil
+	}
+	r.verify = func(_ context.Context, _ image.VerifyOptions) (*image.VerifyResult, error) {
+		return &image.VerifyResult{
+			Status:      image.VerifyStatusVerified,
+			ResolvedRef: image.DefaultRepo + "@sha256:v033",
+		}, nil
+	}
+
+	done := make(chan string, 1)
+	go func() {
+		done <- r.Resolve(context.Background())
+	}()
+
+	<-started
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.Equal(t, image.DefaultRepo+"@sha256:verified", r.Resolve(cancelCtx))
+
+	close(release)
+	assert.Equal(t, image.DefaultRepo+"@sha256:v033", <-done)
+}

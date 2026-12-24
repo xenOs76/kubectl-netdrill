@@ -6,7 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"sync"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -137,7 +138,8 @@ to AI clients. Use --owner to bind create/delete/exec to pods you own.`,
 // mcpImageResolver caches the resolved (and optionally Cosign-verified) image
 // for a TTL so long-lived MCP server processes pick up new :latest releases.
 type mcpImageResolver struct {
-	mu              sync.Mutex
+	mu              chan struct{}
+	cachedImage     atomic.Pointer[string]
 	configuredImage string
 	resolvedTag     string
 	currentImage    string
@@ -158,7 +160,8 @@ func newMCPImageResolver(
 ) *mcpImageResolver {
 	now := time.Now
 
-	return &mcpImageResolver{
+	r := &mcpImageResolver{
+		mu:              make(chan struct{}, 1),
 		configuredImage: configuredImage,
 		resolvedTag:     resolvedTag,
 		currentImage:    currentImage,
@@ -171,15 +174,26 @@ func newMCPImageResolver(
 		resolveLatest:   resolveLatestImage,
 		verify:          verifyImageFn,
 	}
+	r.cachedImage.Store(&currentImage)
+
+	return r
 }
 
 // Resolve returns the cached image, refreshing from the registry when the TTL
 // has expired and falling back to the last known good image on error.
 func (r *mcpImageResolver) Resolve(ctx context.Context) string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	if !r.resolveEnabled || !image.NeedsLatestResolution(r.configuredImage) {
+		return r.currentImage
+	}
+
+	select {
+	case r.mu <- struct{}{}:
+		defer func() { <-r.mu }()
+	case <-ctx.Done():
+		if cached := r.cachedImage.Load(); cached != nil {
+			return *cached
+		}
+
 		return r.currentImage
 	}
 
@@ -208,35 +222,56 @@ func (r *mcpImageResolver) Resolve(ctx context.Context) string {
 	nextImage := resolved
 
 	if r.verifyEnabled {
-		verifyCtx, vCancel := context.WithTimeout(ctx, verifyTimeout)
-		defer vCancel()
-
-		opts := r.verifyOpts
-		opts.Image = resolved
-
-		res, err := r.verify(verifyCtx, opts)
-		if err != nil {
-			slog.Warn("cosign verification failed on image refresh; keeping last known good image",
-				"candidate", resolved, "fallback", r.currentImage, "err", err)
+		verifiedImage, ok := r.verifyRefreshCandidate(ctx, resolved)
+		if !ok {
 			r.expiresAt = r.now().Add(r.ttl)
 
 			return r.currentImage
 		}
 
-		if res.Status == image.VerifyStatusSkippedMissing {
-			slog.Warn("image has no cosign signatures; skipping verification", "image", resolved)
-		} else {
-			slog.Info("verified cosign signature on refresh", "image", resolved, "digest", res.Digest)
-			nextImage = res.ResolvedRef
-		}
+		nextImage = verifiedImage
 	}
 
 	slog.Info("refreshed netdrill image", "from", r.currentImage, "to", nextImage)
 	r.resolvedTag = resolved
 	r.currentImage = nextImage
+	r.cachedImage.Store(&nextImage)
 	r.expiresAt = r.now().Add(r.ttl)
 
 	return r.currentImage
+}
+
+func (r *mcpImageResolver) verifyRefreshCandidate(ctx context.Context, candidate string) (string, bool) {
+	verifyCtx, vCancel := context.WithTimeout(ctx, verifyTimeout)
+	defer vCancel()
+
+	opts := r.verifyOpts
+	opts.Image = candidate
+
+	res, err := r.verify(verifyCtx, opts)
+	if err != nil {
+		slog.Warn("cosign verification failed on image refresh; keeping last known good image",
+			"candidate", candidate, "fallback", r.currentImage, "err", err)
+
+		return "", false
+	}
+
+	if res.Status != image.VerifyStatusSkippedMissing {
+		slog.Info("verified cosign signature on refresh", "image", candidate, "digest", res.Digest)
+
+		return res.ResolvedRef, true
+	}
+
+	if strings.Contains(r.currentImage, "@sha256:") {
+		slog.Warn("candidate image has no cosign signatures; keeping verified digest",
+			"candidate", candidate, "image", r.currentImage)
+
+		return "", false
+	}
+
+	slog.Warn("image has no cosign signatures; skipping verification", "image", candidate)
+
+	return candidate, true
 }
 
 func init() {

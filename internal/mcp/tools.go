@@ -684,6 +684,8 @@ func handleDebugAdd(ctx context.Context, deps *Deps, in debugAddInput) (*mcp.Cal
 		return nil, nil, errors.New("podName is required")
 	}
 
+	img := deps.resolveImage(ctx)
+
 	if _, err := deps.getAuthorizedPod(ctx, ns, podName, in.TicketID); err != nil {
 		return nil, nil, err
 	}
@@ -692,7 +694,7 @@ func handleDebugAdd(ctx context.Context, deps *Deps, in debugAddInput) (*mcp.Cal
 		Namespace:       ns,
 		PodName:         podName,
 		ContainerName:   netdrill.ContainerDebug,
-		Image:           deps.resolveImage(ctx),
+		Image:           img,
 		ImagePullPolicy: deps.Cfg.ImagePullPolicy,
 		TargetProcess:   in.TargetContainer,
 	}

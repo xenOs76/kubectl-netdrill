@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -363,4 +364,30 @@ func TestFetchTags_PaginationEdgeCases(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "exceeded maximum tag pagination limit")
 	})
+}
+
+func TestResolveSameOriginURL(t *testing.T) {
+	t.Parallel()
+
+	baseHTTPS, err := url.Parse("https://ghcr.io/v2/x/y/tags/list")
+	require.NoError(t, err)
+
+	got, ok := resolveSameOriginURL("HTTPS://GHCR.IO:443/v2/x/y/tags/list?last=a", baseHTTPS)
+	assert.True(t, ok)
+	assert.Contains(t, got, "/v2/x/y/tags/list?last=a")
+
+	_, ok = resolveSameOriginURL("https://ghcr.io:8443/v2/x/y/tags/list", baseHTTPS)
+	assert.False(t, ok)
+
+	_, ok = resolveSameOriginURL("http://ghcr.io/v2/x/y/tags/list", baseHTTPS)
+	assert.False(t, ok)
+
+	_, ok = resolveSameOriginURL("https://evil.example/v2/x/y/tags/list", baseHTTPS)
+	assert.False(t, ok)
+
+	baseHTTP, err := url.Parse("http://registry.local:80/v2/x/y/tags/list")
+	require.NoError(t, err)
+
+	_, ok = resolveSameOriginURL("http://REGISTRY.LOCAL/v2/x/y/tags/list?n=10", baseHTTP)
+	assert.True(t, ok)
 }

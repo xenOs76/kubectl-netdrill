@@ -369,11 +369,28 @@ func resolveSameOriginURL(rawTarget string, baseURL *url.URL) (string, bool) {
 		return "", false
 	}
 
-	if resolved.Scheme != baseURL.Scheme || resolved.Host != baseURL.Host {
+	if !strings.EqualFold(resolved.Scheme, baseURL.Scheme) ||
+		!strings.EqualFold(resolved.Hostname(), baseURL.Hostname()) ||
+		effectivePort(resolved) != effectivePort(baseURL) {
 		return "", false
 	}
 
 	return resolved.String(), true
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
 }
 
 func splitLinkParams(s string) (params, rest string) {
