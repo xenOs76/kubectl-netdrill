@@ -269,12 +269,13 @@ jobs:
   goreleaser_smoke_macos:
     name: Smoke-test macOS (arm64)
     runs-on: macos-latest
-    continue-on-error: true
     timeout-minutes: 5
     permissions:
       contents: read
     needs:
       - goreleaser_test
+    outputs:
+      smoke_outcome: ${{ steps.smoke.outcome }}
     steps:
       - name: Download snapshot packages
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -282,6 +283,7 @@ jobs:
           name: dist-packages
 
       - name: Verify Darwin arm64 archive and binary
+        id: smoke
         run: |
           set -euo pipefail
           uname_arch=$(uname -m)
@@ -370,7 +372,14 @@ jobs:
           echo "commit=${tag_commit}" >> "$GITHUB_OUTPUT"
 
   goreleaser:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: >-
+      !cancelled() &&
+      startsWith(github.ref, 'refs/tags/') &&
+      needs.code_checks.result == 'success' &&
+      needs.goreleaser_smoke.result == 'success' &&
+      needs.goreleaser_smoke_krew.result == 'success' &&
+      needs.verify_tag_signature.result == 'success' &&
+      (needs.goreleaser_smoke_macos.result == 'success' || needs.goreleaser_smoke_macos.outputs.smoke_outcome != 'failure')
     name: GoReleaser release
     runs-on: ubuntu-latest
     permissions:
